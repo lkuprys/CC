@@ -102,6 +102,9 @@ const KOLOSUS_MAPPING = [
   { match: /Kindle\s+(?:Paperwhite\s+)?5\b/i, template: 'Kindle 5', model: 'Kindle 5/6' }
 ];
 
+const PRINT_DETAIL_CARD_SELECTOR = ".print-detail-item, .print-detail-card";
+const PRINT_DIALOG_SELECTOR = ".modal, .dialog, [role='dialog'], .p-dialog, [class*='modal'], [class*='dialog'], .frame-plan-body";
+
 // Puslapio tekstas įterpiamas į HTML tik išvalytas (kitaip produkto pavadinime esantis
 // <img onerror=...> būtų įvykdytas puslapyje)
 function escapeHtml(value) {
@@ -164,6 +167,27 @@ function injectStyles() {
     }
     .kolosus-toggle-btn:hover {
       background-color: #059669;
+    }
+    .kolosus-highgap-btn {
+      display: inline-flex;
+      align-items: center;
+      padding: 7px 12px;
+      margin-inline-start: 10px;
+      border: 1px solid #0f766e;
+      border-radius: 999px;
+      background: #ffffff;
+      color: #0f766e;
+      font: inherit;
+      font-size: 12px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .kolosus-highgap-btn:hover {
+      background: #f0fdfa;
+    }
+    .kolosus-highgap-btn:disabled {
+      opacity: 0.6;
+      cursor: wait;
     }
     .kolosus-grouped-container {
       margin-top: 6px;
@@ -372,13 +396,13 @@ function extractPIDDirect(container) {
   return null;
 }
 
-function getValidDesignImages() {
-  const modal = document.querySelector(".modal, .dialog, [role='dialog'], .p-dialog, [class*='modal'], [class*='dialog'], .frame-plan-body");
+function getValidDesignImages(selectedCard = null) {
+  const modal = selectedCard?.closest(PRINT_DIALOG_SELECTOR) || document.querySelector(PRINT_DIALOG_SELECTOR);
   const searchRoot = modal || document.body;
 
   const validDesigns = [];
   const seenPIDs = new Set();
-  const fullText = searchRoot.innerText || document.body.innerText || "";
+  const fullText = searchRoot.innerText || searchRoot.textContent || document.body.innerText || "";
   let bidNumber = null;
   const bidMatch = fullText.match(/BID-(\d+)/i) || document.location.href.match(/bid[-_](\d+)/i);
   if (bidMatch) {
@@ -386,8 +410,9 @@ function getValidDesignImages() {
   }
 
   // 1. Leaf Item Cards: select ONLY inner item containers (.print-detail-item)
-  const cardElements = Array.from(searchRoot.querySelectorAll(".print-detail-item"));
-  const targetCards = cardElements.length > 0 ? cardElements : Array.from(searchRoot.querySelectorAll(".print-detail-card"));
+  const cardElements = searchRoot.querySelectorAll(".print-detail-item");
+  const targetCards = selectedCard ? [selectedCard] :
+    (cardElements.length > 0 ? cardElements : searchRoot.querySelectorAll(".print-detail-card"));
   
   if (targetCards.length > 0) {
     targetCards.forEach((card) => {
@@ -413,7 +438,7 @@ function getValidDesignImages() {
   }
 
   // 2. Fallback: Image-by-image extraction if no cards found
-  if (validDesigns.length === 0) {
+  if (!selectedCard && validDesigns.length === 0) {
     const imgs = Array.from(searchRoot.querySelectorAll("img"));
     imgs.forEach((img) => {
       const src = img.src || "";
@@ -453,44 +478,47 @@ function getValidDesignImages() {
   return { designs: validDesigns, bidNumber };
 }
 
-function collectAndSendDesigns() {
-  const modal = document.querySelector(".modal, .dialog, [role='dialog'], .p-dialog, [class*='modal'], [class*='dialog'], .frame-plan-body");
-  const contextText = modal ? modal.innerText : document.body.innerText;
-
-  const { designs, bidNumber } = getValidDesignImages();
+function collectAndSendDesigns(selectedCard = null, highGapModel = null, button = null) {
+  const { designs, bidNumber } = getValidDesignImages(selectedCard);
 
   if (designs.length === 0) {
+    if (selectedCard) {
+      alert("⚠️ Šioje kortelėje nerastas spaudos dizainas.");
+      return;
+    }
     alert("⚠️ Nerasta jokių spaudos dizainų! Pirmiausia atidarykite BID užsakymo langą (paspauskite 'Laukiama' arba BID numerį).");
     return;
   }
 
-  let detectedModel = null;
-  for (const rule of KOLOSUS_MAPPING) {
-    if (rule.match.test(contextText)) {
-      // model – kaip modelis vadinamas programoje (jei skiriasi nuo puslapyje rodomo pavadinimo)
-      detectedModel = rule.model || rule.template;
-      break;
-    }
+  let detectedModel = highGapModel;
+  if (!detectedModel) {
+    const root = document.querySelector(PRINT_DIALOG_SELECTOR) || document.body;
+    const contextText = root.innerText || root.textContent;
+    const rule = KOLOSUS_MAPPING.find(rule => rule.match.test(contextText));
+    detectedModel = rule?.model || rule?.template || null;
   }
 
   console.log("🚀 Siunčiami spaudos dizainai į UV Studio:", { count: designs.length, designs, model: detectedModel, bidNumber });
 
+  if (button) button.disabled = true;
   chrome.runtime.sendMessage(
     {
       type: "send_designs",
       designs: designs,
       model: detectedModel,
+      highGap: Boolean(highGapModel),
       jobName: bidNumber ? `BID-${bidNumber}` : null,
       bidNumber: bidNumber
     },
     (response) => {
+      if (button) button.disabled = false;
       if (chrome.runtime.lastError) {
         alert("❌ Plėtinio ryšio klaida: " + chrome.runtime.lastError.message + "\nĮsitikinkite, kad paleista programa!");
         console.error("Extension runtime error:", chrome.runtime.lastError);
         return;
       }
       if (response?.ok) {
-        alert(`✅ Užsakymas ${bidNumber ? 'BID-' + bidNumber : ''} sėkmingai nusiųstas į UV Studio!\nModelis: ${detectedModel || 'Nenustatytas'}\nTikrų dizainų kiekis: ${designs.length}`);
+        alert(`✅ Užsakymas ${bidNumber ? 'BID-' + bidNumber : ''} sėkmingai nusiųstas į UV Studio!\nModelis: ${response.model || detectedModel || 'Nenustatytas'}\nTikrų dizainų kiekis: ${designs.length}`);
       } else {
         alert("❌ Klaida siunčiant į programą: " + (response?.error || "Nežinoma klaida"));
       }
@@ -498,9 +526,52 @@ function collectAndSendDesigns() {
   );
 }
 
+function getSleeveHighGapModel(card) {
+  const text = card.innerText || card.textContent || "";
+  const match = text.match(/\bLaptop\s+Sleeve\s+(13|14|16)\b(?![.,]\d)/i);
+  return match ? `Laptop Sleeve ${match[1]} HighGap` : null;
+}
+
+function injectSleeveHighGapButtons() {
+  for (const card of document.querySelectorAll(PRINT_DETAIL_CARD_SELECTOR)) {
+    const items = card.querySelectorAll(".print-detail-item");
+    const selectedCard = items[0] || card;
+    const printButton = Array.from(card.querySelectorAll("button, a, [role='button']")).find(
+      button => button.closest(PRINT_DETAIL_CARD_SELECTOR) === card &&
+        /^spaustuv[eė]$/i.test((button.innerText || button.textContent || "").trim())
+    );
+    const existing = Array.from(card.querySelectorAll(".kolosus-highgap-btn")).find(
+      button => button.closest(PRINT_DETAIL_CARD_SELECTOR) === card
+    );
+    if (!printButton || items.length > 1 || !getSleeveHighGapModel(selectedCard)) {
+      existing?.remove();
+      continue;
+    }
+    if (existing) {
+      if (printButton.nextElementSibling !== existing) printButton.after(existing);
+      continue;
+    }
+
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "kolosus-highgap-btn";
+    button.textContent = "HighGap";
+    button.addEventListener("click", event => {
+      event.preventDefault();
+      event.stopPropagation();
+      const currentItems = card.querySelectorAll(".print-detail-item");
+      const currentCard = currentItems[0] || card;
+      const model = getSleeveHighGapModel(currentCard);
+      if (currentItems.length <= 1 && model) collectAndSendDesigns(currentCard, model, button);
+    });
+    printButton.after(button);
+  }
+}
+
 // ----------------- CLEAN TARGETED BUTTON INJECTION (FOR ALL STATIONS INCL. MACBOOK) -----------------
 function injectContainerButtons() {
   injectStyles();
+  injectSleeveHighGapButtons();
 
   // 1. In Modal Footer: right next to "Spausdinti BID" button
   const allButtons = Array.from(document.querySelectorAll("button"));
@@ -556,4 +627,4 @@ const observer = new MutationObserver(() => {
   }, 250);
 });
 
-observer.observe(document.body, { childList: true, subtree: true });
+observer.observe(document.body, { childList: true, subtree: true, characterData: true });

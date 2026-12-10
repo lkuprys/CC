@@ -1,10 +1,35 @@
 # -*- coding: utf-8 -*-
 """Vietinis Flask API serveris, per kurį naršyklės plėtinys siunčia užsakymo dizainus."""
+import re
+
 from PySide6.QtCore import QThread, Signal
 from flask import Flask, request, jsonify
 from werkzeug.serving import make_server
 
 from podbase_core import load_models_data, load_jigs_data, log
+
+
+SLEEVE_HIGH_GAP_NAME = re.compile(r'(?:Laptop\s+)?Sleeve\s+(13|14|16)\s*["“”″]?\s+HighGap', re.IGNORECASE)
+
+
+def configured_high_gap_model(requested):
+    match = SLEEVE_HIGH_GAP_NAME.fullmatch((requested or "").strip())
+    if not match:
+        return None
+
+    size = match[1]
+    matches = []
+    for model in load_models_data() or []:
+        name = model.get("name") if isinstance(model, dict) else None
+        if not isinstance(name, str):
+            continue
+        candidate = SLEEVE_HIGH_GAP_NAME.fullmatch(name.strip())
+        if candidate and candidate[1] == size:
+            if name.strip().casefold() == requested.strip().casefold():
+                return name
+            matches.append(name)
+
+    return matches[0] if len(matches) == 1 else None
 
 
 # ----------------- FLASK API SERVER (QThread) -----------------
@@ -41,8 +66,9 @@ class FlaskServerThread(QThread):
                 if host not in ("127.0.0.1", "localhost"):
                     return jsonify({"success": False, "error": "Forbidden host"}), 403
 
-        @self.app.route("/api/add_designs", methods=["POST"])
-        def add_designs():
+        @self.app.route("/api/add_designs", methods=["POST"], defaults={"high_gap": False})
+        @self.app.route("/api/add_designs/highgap", methods=["POST"], defaults={"high_gap": True})
+        def add_designs(high_gap):
             data = request.get_json(silent=True)
             if not isinstance(data, dict):
                 return jsonify({"success": False, "error": "Netinkamas JSON"}), 400
@@ -59,16 +85,31 @@ class FlaskServerThread(QThread):
                 designs.append(d)
             model = data.get("model")
             model = str(model) if isinstance(model, (str, int)) else None
+            if high_gap:
+                configured_model = configured_high_gap_model(model)
+                if not configured_model:
+                    return jsonify({
+                        "success": False,
+                        "error": f"Nerastas priskirtas HighGap šablonas „{model or 'Laptop Sleeve'}“.",
+                    }), 404
+                if not designs:
+                    return jsonify({"success": False, "error": "Nerasta spaudos dizainų."}), 400
+                model = configured_model
             job_name = data.get("jobName") or data.get("bidNumber")
             job_name = str(job_name) if isinstance(job_name, (str, int)) else None
             
             log.info(f"Iš plėtinio gauta: {len(designs)} dizain., modelis={model!r}, užsakymas={job_name!r}")
-            self.designs_received.emit({
+            payload = {
                 "designs": designs,
                 "model": model,
                 "jobName": job_name
-            })
-            return jsonify({"success": True, "count": len(designs)})
+            }
+            response = {"success": True, "count": len(designs)}
+            if high_gap:
+                payload["exactModel"] = True
+                response["model"] = model
+            self.designs_received.emit(payload)
+            return jsonify(response)
 
     def run(self):
         try:

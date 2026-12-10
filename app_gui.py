@@ -1170,13 +1170,24 @@ class ContainerStudioInterface(QWidget):
         self.render_current_bed()
 
     def set_data_from_extension(self, payload):
-        self._clear_job_marks()
         designs = payload.get("designs", [])
         model = payload.get("model", None)
         job_name = payload.get("jobName", None) or ""
 
         matched_idx = -1
-        if model:
+        if payload.get("exactModel"):
+            matched_idx = next((idx for idx, m in enumerate(self.models_data) if m.get("name") == model), -1)
+            if matched_idx == -1:
+                InfoBar.warning(
+                    title="Nerastas HighGap šablonas",
+                    content=model or "",
+                    orient=Qt.Horizontal,
+                    position=InfoBarPosition.TOP_RIGHT,
+                    duration=4000,
+                    parent=self,
+                )
+                return
+        elif model:
             for idx, m in enumerate(self.models_data):
                 m_name = m.get("name", "")
                 aliases = m.get("aliases", [])
@@ -1184,6 +1195,7 @@ class ContainerStudioInterface(QWidget):
                     matched_idx = idx
                     break
 
+        self._clear_job_marks()
         current_idx = self.model_combo.currentIndex()
         is_same_model = (matched_idx != -1 and matched_idx == current_idx)
 
