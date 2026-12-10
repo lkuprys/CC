@@ -104,6 +104,9 @@ const KOLOSUS_MAPPING = [
 
 const PRINT_DETAIL_CARD_SELECTOR = ".print-detail-item, .print-detail-card";
 const PRINT_DIALOG_SELECTOR = ".modal, .dialog, [role='dialog'], .p-dialog, [class*='modal'], [class*='dialog'], .frame-plan-body";
+const PRINT_ACTION_SELECTOR = "button, a, [role='button'], [onclick], .btn, input[type='button'], input[type='submit']";
+const PRINT_ACTION_LABEL = /^spaustuv[eė]$/i;
+const IGNORED_PRINT_ACTION_SELECTOR = "script, style, template, [hidden], [aria-hidden='true']";
 
 // Puslapio tekstas įterpiamas į HTML tik išvalytas (kitaip produkto pavadinime esantis
 // <img onerror=...> būtų įvykdytas puslapyje)
@@ -532,25 +535,73 @@ function getSleeveHighGapModel(card) {
   return match ? `Laptop Sleeve ${match[1]} HighGap` : null;
 }
 
+function isPrintAction(element) {
+  return [element.textContent, element.value, element.getAttribute("aria-label")].some(
+    label => PRINT_ACTION_LABEL.test((label || "").trim())
+  );
+}
+
+function findPrintActions() {
+  const actions = new Set(Array.from(document.querySelectorAll(PRINT_ACTION_SELECTOR)).filter(isPrintAction));
+  // Kai kuriose kortelėse „Spaustuvė“ yra stilizuotas tekstas be button ar role.
+  const labels = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, {
+    acceptNode: node => PRINT_ACTION_LABEL.test(node.textContent.trim()) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP
+  });
+  for (let node = labels.nextNode(); node; node = labels.nextNode()) {
+    let action = node.parentElement;
+    if (action.closest(IGNORED_PRINT_ACTION_SELECTOR) || actions.has(action.closest(PRINT_ACTION_SELECTOR))) continue;
+    // Įterpiame į tą pačią eilutę greta valdiklio, kurio viduje yra užrašas.
+    for (let parent = action.parentElement; parent && isPrintAction(parent); parent = parent.parentElement) {
+      const { display, cursor } = getComputedStyle(parent);
+      if (!display.startsWith("inline") && cursor !== "pointer") break;
+      action = parent;
+    }
+    actions.add(action);
+  }
+
+  return [...actions].filter(action => {
+    if (action.closest(IGNORED_PRINT_ACTION_SELECTOR)) return false;
+    for (let parent = action.parentElement; parent; parent = parent.parentElement) {
+      if (actions.has(parent)) return false;
+    }
+    return true;
+  });
+}
+
+function findSleevePrintCard(action) {
+  const dialog = action.closest(".modal, .dialog, [role='dialog'], .p-dialog, .frame-plan-body");
+  let pidCard = null;
+  for (let parent = action.parentElement; parent && parent !== dialog && parent !== document.body; parent = parent.parentElement) {
+    const items = parent.querySelectorAll(".print-detail-item");
+    if (items.length > 1) break;
+    const text = parent.innerText || parent.textContent || "";
+    const pids = new Set(Array.from(text.matchAll(/\bPID[-:\s#]*(\d+)/gi), match => match[1]));
+    if (pids.size > 1) break;
+
+    const item = items[0];
+    const itemModel = item && getSleeveHighGapModel(item);
+    if (itemModel && item.querySelector("img") && extractPIDDirect(item)) {
+      return { card: item, model: itemModel };
+    }
+    const model = getSleeveHighGapModel(parent);
+    if (!model) continue;
+    const pid = extractPIDDirect(parent);
+    if (parent.querySelector("img") && (pid || parent.matches(PRINT_DETAIL_CARD_SELECTOR))) {
+      return { card: parent, model };
+    }
+    if (pid && !pidCard) pidCard = { card: parent, model };
+  }
+  return pidCard;
+}
+
 function injectSleeveHighGapButtons() {
-  for (const card of document.querySelectorAll(PRINT_DETAIL_CARD_SELECTOR)) {
-    const items = card.querySelectorAll(".print-detail-item");
-    const selectedCard = items[0] || card;
-    const printButton = Array.from(card.querySelectorAll("button, a, [role='button']")).find(
-      button => button.closest(PRINT_DETAIL_CARD_SELECTOR) === card &&
-        /^spaustuv[eė]$/i.test((button.innerText || button.textContent || "").trim())
-    );
-    const existing = Array.from(card.querySelectorAll(".kolosus-highgap-btn")).find(
-      button => button.closest(PRINT_DETAIL_CARD_SELECTOR) === card
-    );
-    if (!printButton || items.length > 1 || !getSleeveHighGapModel(selectedCard)) {
-      existing?.remove();
-      continue;
-    }
-    if (existing) {
-      if (printButton.nextElementSibling !== existing) printButton.after(existing);
-      continue;
-    }
+  const printActions = new Set(findPrintActions().filter(action => findSleevePrintCard(action)));
+  for (const button of document.querySelectorAll(".kolosus-highgap-btn")) {
+    if (!printActions.has(button.previousElementSibling)) button.remove();
+  }
+
+  for (const action of printActions) {
+    if (action.nextElementSibling?.classList.contains("kolosus-highgap-btn")) continue;
 
     const button = document.createElement("button");
     button.type = "button";
@@ -559,12 +610,10 @@ function injectSleeveHighGapButtons() {
     button.addEventListener("click", event => {
       event.preventDefault();
       event.stopPropagation();
-      const currentItems = card.querySelectorAll(".print-detail-item");
-      const currentCard = currentItems[0] || card;
-      const model = getSleeveHighGapModel(currentCard);
-      if (currentItems.length <= 1 && model) collectAndSendDesigns(currentCard, model, button);
+      const selected = findSleevePrintCard(action);
+      if (selected) collectAndSendDesigns(selected.card, selected.model, button);
     });
-    printButton.after(button);
+    action.after(button);
   }
 }
 
